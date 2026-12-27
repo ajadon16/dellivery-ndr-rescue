@@ -1,11 +1,16 @@
 export interface OverviewData {
   total_cases: number;
+  contacted_count: number;
+  resolved_count: number;
   rescued_shipments: number;
+  rescued_pct: number;
+  median_time_to_resolve_minutes: number | null;
   rto_count: number;
   opt_out_count: number;
   escalated_count: number;
   human_takeover_active: number;
   pending_tms_operations: number;
+  uncertain_tms_operations: number;
   by_state: Record<string, number>;
   by_reason: Record<string, number>;
   by_outcome: Record<string, number>;
@@ -33,6 +38,9 @@ export interface CostSummary {
   cost_per_rescued_estimated_inr: number | null;
   cost_per_rescued_combined_inr: number | null;
   notes: string;
+  ai_cost_status?: string;
+  communication_cost_status?: string;
+  infra_cost_status?: string;
 }
 
 export interface NDRCaseListItem {
@@ -118,6 +126,52 @@ export interface NDRCaseDetail extends NDRCaseListItem {
   scheduled_jobs: ScheduledJobItem[];
 }
 
+export interface TimelineEvent {
+  at: string;
+  event_type: string;
+  actor: string;
+  summary: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AuditLogItem {
+  id: number;
+  entity_type: string;
+  entity_id: string;
+  actor: string;
+  action: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface BrandConfigItem {
+  id: number;
+  brand_name: string;
+  display_name: string;
+  tone: string;
+  allowed_actions: string[];
+  supported_languages: string[];
+  custom_messages: Record<string, string>;
+  restrictions: Record<string, unknown>;
+  voice_enabled: boolean;
+  voice_languages: string[];
+  max_voice_attempts: number;
+}
+
+export interface VoiceCallItem {
+  id: number;
+  awb: string;
+  provider: string;
+  provider_call_sid: string | null;
+  idempotency_key: string;
+  language: string;
+  status: string;
+  customer_response: string | null;
+  attempt_count: number;
+  last_error: string | null;
+  created_at: string;
+}
+
 export interface EvalRunData {
   total_cases: number;
   passed_cases: number;
@@ -127,7 +181,15 @@ export interface EvalRunData {
   no_promise_pass_rate: number;
   close_politely_pass_rate: number;
   summary?: {
+    tms_mode?: string;
+    classification_accuracy?: number;
+    action_execution_rate?: number;
+    mocked_tms_write_back_rate?: number;
+    e2e_recovery_rate?: number;
+    no_reply_pass_rate?: number;
     by_action?: Record<string, { passed: number; total: number; rate: number }>;
     by_language?: Record<string, { passed: number; total: number; rate: number }>;
+    by_reason?: Record<string, { passed: number; total: number; rate: number }>;
+    confusion_matrix?: Record<string, Record<string, number>>;
   };
 }

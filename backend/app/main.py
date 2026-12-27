@@ -6,25 +6,31 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.auth import Principal, require_admin, require_ops
+from app.brands import seed_default_brands
 from app.config import get_settings
 from app.cost import compute_cost_summary
-from app.db import Base, engine, get_db
+from app.db import Base, get_db, get_engine
 from app.eval_harness import run_eval_on_file
 from app.ingestion import poll_tms_ndrs
 from app.models import (
     AuditLog,
+    BrandConfig,
     CostEntry,
     EvalRun,
     Message,
     NDRCase,
     ScheduledJob,
     TMSOperation,
+    VoiceCall,
 )
+from app.voice import TwilioVoiceProvider, build_twiml_response
 from app.schemas import (
     AgentMessageIn,
     CreateSimulatedCaseIn,
@@ -34,15 +40,19 @@ from app.schemas import (
     TakeoverIn,
     WebhookNDRIn,
 )
-from app.security import PIIRedactingFilter
+from app.security import PIIRedactingFilter, mask_address_display
 from app.service import (
     execute_tms_operation,
     handle_customer_message,
+    is_operation_superseded,
+    reconcile_uncertain_operation,
+    record_voice_webhook_outcome,
     release_to_bot,
     run_due_reminder_jobs,
     send_agent_message,
     send_initial_outreach,
     trigger_human_takeover,
+    trigger_outbound_voice_call,
     upsert_ndr_event,
     utcnow,
 )
@@ -63,32 +73,39 @@ def get_tms_client() -> TMSClient | None:
         rate_limit_per_minute=settings.tms_rate_limit_per_minute,
         max_retries=settings.tms_max_retries,
         timeout_seconds=settings.tms_timeout_seconds,
+        redis_url=settings.redis_url,
     )
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Ensure schema exists for local SQLite dev; in Postgres production run `alembic upgrade head`.
+    settings.validate_production_safety()
     if settings.database_url.startswith("sqlite"):
-        Base.metadata.create_all(bind=engine)
+        Base.metadata.create_all(bind=get_engine())
     yield
 
 
 app = FastAPI(
     title="Dellivery NDR Rescue API",
-    version="1.0.0",
+    version="1.1.0",
     description="Deterministic-first logistics NDR recovery platform with idempotent TMS integration.",
     lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.cors_origin_list,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key", "Idempotency-Key"],
 )
 
+
+from app.routes_closure import router as closure_router
+from app.routes_eval_api import router as eval_api_router
+
+app.include_router(closure_router)
+app.include_router(eval_api_router)
 
 @app.get("/health")
 def health() -> dict[str, Any]:
@@ -110,7 +127,10 @@ def ready(db: Session = Depends(get_db)) -> dict[str, str]:
 
 # --- Overview KPIs & Cost Ledger ---
 @app.get("/api/overview")
-def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_overview(
+    _principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     total_cases = db.scalar(select(func.count()).select_from(NDRCase)) or 0
     by_state = {
         k: v
@@ -136,6 +156,22 @@ def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
     }
 
     rescued_outcomes = ("reattempt", "address_update", "prepaid")
+    contacted_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(NDRCase)
+            .where(NDRCase.outreach_sent_at.is_not(None))
+        )
+        or 0
+    )
+    resolved_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(NDRCase)
+            .where(NDRCase.state.in_(["RESOLVED", "CLOSED_POLITELY", "OPTED_OUT"]))
+        )
+        or 0
+    )
     rescued_count = (
         db.scalar(
             select(func.count())
@@ -144,11 +180,42 @@ def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         )
         or 0
     )
+    rescued_pct = round((rescued_count / total_cases) * 100.0, 2) if total_cases > 0 else 0.0
+
+    # Real persisted median time-to-resolve (minutes) across cases with resolved_at & outreach_sent_at
+    ttr_rows = db.execute(
+        select(NDRCase.outreach_sent_at, NDRCase.resolved_at).where(
+            NDRCase.outreach_sent_at.is_not(None),
+            NDRCase.resolved_at.is_not(None),
+        )
+    ).all()
+    ttr_minutes = sorted(
+        max((r_at - o_at).total_seconds() / 60.0, 0.0)
+        for o_at, r_at in ttr_rows
+        if o_at and r_at
+    )
+    if ttr_minutes:
+        mid = len(ttr_minutes) // 2
+        if len(ttr_minutes) % 2 == 1:
+            median_ttr_min: float | None = round(ttr_minutes[mid], 2)
+        else:
+            median_ttr_min = round((ttr_minutes[mid - 1] + ttr_minutes[mid]) / 2.0, 2)
+    else:
+        median_ttr_min = None
+
     pending_tms_ops = (
         db.scalar(
             select(func.count())
             .select_from(TMSOperation)
-            .where(TMSOperation.status.in_(["PENDING", "RETRYING", "AWAITING_TMS", "DLQ"]))
+            .where(TMSOperation.status.in_(["PENDING", "RETRYING", "AWAITING_TMS", "UNCERTAIN_WRITE", "FAILED", "DLQ"]))
+        )
+        or 0
+    )
+    uncertain_tms_ops = (
+        db.scalar(
+            select(func.count())
+            .select_from(TMSOperation)
+            .where(TMSOperation.status == "UNCERTAIN_WRITE")
         )
         or 0
     )
@@ -163,12 +230,17 @@ def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
 
     return {
         "total_cases": total_cases,
+        "contacted_count": contacted_count,
+        "resolved_count": resolved_count,
         "rescued_shipments": rescued_count,
+        "rescued_pct": rescued_pct,
+        "median_time_to_resolve_minutes": median_ttr_min,
         "rto_count": by_outcome.get("rto", 0),
         "opt_out_count": by_state.get("OPTED_OUT", 0),
         "escalated_count": by_state.get("ESCALATED", 0),
         "human_takeover_active": human_active,
         "pending_tms_operations": pending_tms_ops,
+        "uncertain_tms_operations": uncertain_tms_ops,
         "by_state": by_state,
         "by_reason": by_reason,
         "by_outcome": by_outcome,
@@ -184,7 +256,10 @@ def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @app.get("/api/costs")
-def get_costs(db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_costs(
+    _principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     rows = db.execute(
         select(CostEntry.category, CostEntry.cost_type, func.sum(CostEntry.amount_inr))
         .group_by(CostEntry.category, CostEntry.cost_type)
@@ -200,13 +275,23 @@ def get_costs(db: Session = Depends(get_db)) -> dict[str, Any]:
         )
         or 0
     )
+
+    # Prorate estimated_infra_monthly_inr to the actual active pilot window (min 1 day, max 30 days)
+    est_infra_monthly = float(settings.estimated_infra_monthly_inr or 0.0)
+    prorated_infra = 0.0
+    if est_infra_monthly > 0:
+        earliest = db.scalar(select(func.min(NDRCase.created_at)))
+        if earliest is not None:
+            elapsed_days = max((utcnow() - earliest).total_seconds() / 86400.0, 1.0)
+            prorated_infra = round(est_infra_monthly * min(elapsed_days / 30.0, 1.0), 4)
+
     summary = compute_cost_summary(
         actual_ai_inr=buckets.get(("ai", "ACTUAL"), 0.0),
         actual_comm_inr=buckets.get(("communication", "ACTUAL"), 0.0),
         actual_infra_inr=buckets.get(("infrastructure", "ACTUAL"), 0.0),
         estimated_ai_inr=buckets.get(("ai", "ESTIMATED"), 0.0),
         estimated_comm_inr=buckets.get(("communication", "ESTIMATED"), 0.0),
-        estimated_infra_inr=buckets.get(("infrastructure", "ESTIMATED"), float(settings.estimated_infra_monthly_inr or 0.0)),
+        estimated_infra_inr=buckets.get(("infrastructure", "ESTIMATED"), prorated_infra),
         rescued_shipments=rescued,
     )
     return summary.__dict__
@@ -217,11 +302,13 @@ def get_costs(db: Session = Depends(get_db)) -> dict[str, Any]:
 def list_cases(
     state: str | None = Query(None),
     reason_code: str | None = Query(None),
+    outcome: str | None = Query(None),
     language: str | None = Query(None),
     handler_mode: str | None = Query(None),
     search: str | None = Query(None),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    _principal: Principal = Depends(require_ops),
     db: Session = Depends(get_db),
 ) -> list[NDRCase]:
     stmt = select(NDRCase)
@@ -229,6 +316,8 @@ def list_cases(
         stmt = stmt.where(NDRCase.state == state)
     if reason_code:
         stmt = stmt.where(NDRCase.reason_code == reason_code)
+    if outcome:
+        stmt = stmt.where(NDRCase.outcome == outcome)
     if language:
         stmt = stmt.where(NDRCase.detected_language == language)
     if handler_mode:
@@ -241,7 +330,11 @@ def list_cases(
 
 
 @app.get("/api/cases/{awb}", response_model=NDRCaseDetail)
-def get_case(awb: str, db: Session = Depends(get_db)) -> NDRCase:
+def get_case(
+    awb: str,
+    principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> NDRCase:
     case = db.scalar(
         select(NDRCase)
         .options(
@@ -253,11 +346,20 @@ def get_case(awb: str, db: Session = Depends(get_db)) -> NDRCase:
     )
     if case is None:
         raise HTTPException(status_code=404, detail="NDR case not found")
+    # Detach before masking so we never mutate the persisted DB row
+    if settings.mask_address_in_api and principal.role != "admin":
+        db.expunge(case)
+        case.address_line1 = mask_address_display(case.address_line1)
     return case
 
 
 @app.post("/api/cases/{awb}/customer-reply")
-def customer_reply(awb: str, body: CustomerReplyIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+def customer_reply(
+    awb: str,
+    body: CustomerReplyIn,
+    _principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     case = db.scalar(select(NDRCase).where(NDRCase.awb == awb))
     if case is None:
         raise HTTPException(status_code=404, detail="NDR case not found")
@@ -272,7 +374,12 @@ def customer_reply(awb: str, body: CustomerReplyIn, db: Session = Depends(get_db
 
 
 @app.post("/api/cases/{awb}/takeover")
-def takeover_case(awb: str, body: TakeoverIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+def takeover_case(
+    awb: str,
+    body: TakeoverIn,
+    _principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     case = db.scalar(select(NDRCase).where(NDRCase.awb == awb))
     if case is None:
         raise HTTPException(status_code=404, detail="NDR case not found")
@@ -282,7 +389,12 @@ def takeover_case(awb: str, body: TakeoverIn, db: Session = Depends(get_db)) -> 
 
 
 @app.post("/api/cases/{awb}/release")
-def release_case(awb: str, body: TakeoverIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+def release_case(
+    awb: str,
+    body: TakeoverIn,
+    _principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     case = db.scalar(select(NDRCase).where(NDRCase.awb == awb))
     if case is None:
         raise HTTPException(status_code=404, detail="NDR case not found")
@@ -295,7 +407,12 @@ def release_case(awb: str, body: TakeoverIn, db: Session = Depends(get_db)) -> d
 
 
 @app.post("/api/cases/{awb}/agent-message")
-def agent_message(awb: str, body: AgentMessageIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+def agent_message(
+    awb: str,
+    body: AgentMessageIn,
+    _principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     case = db.scalar(select(NDRCase).where(NDRCase.awb == awb))
     if case is None:
         raise HTTPException(status_code=404, detail="NDR case not found")
@@ -308,26 +425,52 @@ def agent_message(awb: str, body: AgentMessageIn, db: Session = Depends(get_db))
 
 
 @app.post("/api/cases/{awb}/retry-tms")
-def retry_case_tms(awb: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+def retry_case_tms(
+    awb: str,
+    _principal: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     case = db.scalar(select(NDRCase).where(NDRCase.awb == awb))
     if case is None:
         raise HTTPException(status_code=404, detail="NDR case not found")
     ops = db.scalars(
         select(TMSOperation).where(
             TMSOperation.ndr_case_id == case.id,
-            TMSOperation.status.in_(["PENDING", "RETRYING", "AWAITING_TMS", "DLQ", "FAILED"]),
+            TMSOperation.status.in_(["PENDING", "RETRYING", "AWAITING_TMS", "DLQ", "FAILED", "CANCELLED"]),
         )
     ).all()
     if not ops:
         return {"retried": 0, "message": "No pending or failed TMS operations."}
+
+    retryable: list[TMSOperation] = []
+    skipped: list[dict[str, Any]] = []
+    for op in ops:
+        superseded, reason = is_operation_superseded(case, op)
+        if superseded:
+            if op.status != "CANCELLED":
+                op.status = "CANCELLED"
+                op.last_error = reason
+                op.next_retry_at = None
+            skipped.append({"id": op.id, "type": op.operation_type, "status": op.status, "reason": reason})
+        else:
+            retryable.append(op)
+
+    if not retryable:
+        db.commit()
+        return {
+            "retried": 0,
+            "skipped": skipped,
+            "message": "Cancelled or superseded operations cannot be retried.",
+        }
+
     tms_client = get_tms_client()
     try:
         results = []
-        for op in ops:
+        for op in retryable:
             updated = execute_tms_operation(db, case, op.operation_type.lower(), op.request_payload, tms_client)
             results.append({"id": updated.id, "type": updated.operation_type, "status": updated.status, "error": updated.last_error})
         db.commit()
-        return {"retried": len(results), "results": results}
+        return {"retried": len(results), "results": results, "skipped": skipped}
     finally:
         if tms_client is not None:
             tms_client.close()
@@ -335,7 +478,11 @@ def retry_case_tms(awb: str, db: Session = Depends(get_db)) -> dict[str, Any]:
 
 # --- Simulation & Testing Endpoints ---
 @app.post("/api/simulator/cases")
-def create_simulated_case(body: CreateSimulatedCaseIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+def create_simulated_case(
+    body: CreateSimulatedCaseIn,
+    _principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     uid = uuid.uuid4().hex[:6].upper()
     event = {
         "ndr_id": f"NDRSIM{uid}",
@@ -350,7 +497,7 @@ def create_simulated_case(body: CreateSimulatedCaseIn, db: Session = Depends(get
         "customer": {
             "name": body.customer_name,
             "phone": "9000000000",
-            "preferred_language": body.language if body.language != "hinglish" else None,
+            "preferred_language": body.language,
         },
         "address": {
             "line1": "Flat 101, Demo Residency",
@@ -360,22 +507,76 @@ def create_simulated_case(body: CreateSimulatedCaseIn, db: Session = Depends(get
         "items": [{"sku": "SKUDEMO", "name": "Demo Item", "qty": 1}],
     }
     case, _ = upsert_ndr_event(db, event, settings, source="simulator")
-    if body.language == "hinglish":
-        case.detected_language = "hinglish"
     send_initial_outreach(db, case, settings)
     db.commit()
     return {"awb": case.awb, "ndr_id": case.ndr_id, "state": case.state, "language": case.detected_language}
 
 
 @app.post("/api/worker/run-reminders")
-def trigger_reminders(db: Session = Depends(get_db)) -> dict[str, int]:
+def trigger_reminders(
+    _principal: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
     res = run_due_reminder_jobs(db, settings)
     db.commit()
     return res
 
 
+@app.get("/api/tms/operations")
+def list_tms_operations(
+    status: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=300),
+    _principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    stmt = select(TMSOperation)
+    if status:
+        stmt = stmt.where(TMSOperation.status == status)
+    rows = db.scalars(stmt.order_by(TMSOperation.updated_at.desc()).limit(limit)).all()
+    return [
+        {
+            "id": r.id,
+            "awb": r.awb,
+            "operation_type": r.operation_type,
+            "idempotency_key": r.idempotency_key,
+            "request_payload": r.request_payload,
+            "response_status": r.response_status,
+            "attempt_count": r.attempt_count,
+            "status": r.status,
+            "last_error": r.last_error,
+            "updated_at": r.updated_at,
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/tms/operations/{op_id}/reconcile")
+def reconcile_tms_op(
+    op_id: int,
+    _principal: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    op = db.get(TMSOperation, op_id)
+    if op is None:
+        raise HTTPException(status_code=404, detail="TMS operation not found")
+    case = db.get(NDRCase, op.ndr_case_id) if op.ndr_case_id else None
+    if case is None:
+        raise HTTPException(status_code=404, detail="Associated NDR case not found")
+    tms_client = get_tms_client()
+    try:
+        res = reconcile_uncertain_operation(db, case, op, tms_client)
+        db.commit()
+        return res
+    finally:
+        if tms_client is not None:
+            tms_client.close()
+
+
 @app.post("/api/tms/poll")
-def trigger_tms_poll(db: Session = Depends(get_db)) -> dict[str, Any]:
+def trigger_tms_poll(
+    _principal: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     tms_client = get_tms_client()
     if tms_client is None:
         raise HTTPException(
@@ -389,13 +590,30 @@ def trigger_tms_poll(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 # --- TMS Webhook Receiver ---
+# Note: The TMS provider documentation does not specify an incoming webhook
+# signature/HMAC scheme. Authenticated polling (GET /v1/ndr via poll_tms_ndrs)
+# remains the authoritative, authenticated ingestion path.
+_ALLOWED_NDR_REASONS = {
+    "CUSTOMER_NOT_REACHABLE",
+    "ADDRESS_ISSUE",
+    "FUTURE_DELIVERY_REQUESTED",
+    "CUSTOMER_REFUSED",
+    "COD_NOT_READY",
+}
+
+
 @app.post("/webhooks/tms")
 def tms_webhook(payload: WebhookNDRIn, db: Session = Depends(get_db)) -> dict[str, Any]:
     if payload.event != "ndr.created":
         return {"ignored": True, "event": payload.event}
     data = payload.data
-    if not data.get("ndr_id") or not data.get("awb"):
-        raise HTTPException(status_code=400, detail="Missing ndr_id or awb in webhook payload")
+    ndr_id = str(data.get("ndr_id") or "").strip()
+    awb = str(data.get("awb") or "").strip()
+    if not ndr_id or not awb or len(ndr_id) > 64 or len(awb) > 64:
+        raise HTTPException(status_code=400, detail="Missing or invalid ndr_id or awb in webhook payload")
+    reason_code = data.get("reason_code")
+    if reason_code is not None and str(reason_code) not in _ALLOWED_NDR_REASONS:
+        raise HTTPException(status_code=422, detail="Unsupported NDR reason_code in webhook payload")
     case, created = upsert_ndr_event(db, data, settings, source="tms_webhook")
     if created and case.state == "NEW":
         send_initial_outreach(db, case, settings)
@@ -405,7 +623,11 @@ def tms_webhook(payload: WebhookNDRIn, db: Session = Depends(get_db)) -> dict[st
 
 # --- Audit Log & Evaluation Runs ---
 @app.get("/api/audit")
-def get_audit(limit: int = Query(50, ge=1, le=200), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+def get_audit(
+    limit: int = Query(50, ge=1, le=200),
+    _principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
     rows = db.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(limit)).all()
     return [
         {
@@ -422,7 +644,10 @@ def get_audit(limit: int = Query(50, ge=1, le=200), db: Session = Depends(get_db
 
 
 @app.get("/api/eval/latest")
-def get_latest_eval(db: Session = Depends(get_db)) -> dict[str, Any] | None:
+def get_latest_eval(
+    _principal: Principal = Depends(require_ops),
+    db: Session = Depends(get_db),
+) -> dict[str, Any] | None:
     row = db.scalar(select(EvalRun).order_by(EvalRun.id.desc()).limit(1))
     if row is None:
         return None
@@ -441,7 +666,16 @@ def get_latest_eval(db: Session = Depends(get_db)) -> dict[str, Any] | None:
 
 
 @app.post("/api/eval/run")
-def run_eval(dataset_path: str = Query(""), db: Session = Depends(get_db)) -> dict[str, Any]:
+def run_eval(
+    dataset_path: str = Query(""),
+    _principal: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if not settings.enable_eval_endpoints:
+        raise HTTPException(
+            status_code=403,
+            detail="Evaluation endpoint disabled. Set ENABLE_EVAL_ENDPOINTS=true to enable.",
+        )
     candidates = [
         Path(dataset_path) if dataset_path else None,
         Path("data/raw/sample_conversations.jsonl"),

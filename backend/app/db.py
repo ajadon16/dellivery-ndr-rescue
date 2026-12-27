@@ -30,9 +30,28 @@ def _make_engine(database_url: str):
     return eng
 
 
-_settings = get_settings()
-engine = _make_engine(_settings.database_url)
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+_engine = None
+_session_local = None
+
+
+def get_engine():
+    global _engine
+    if _engine is None:
+        _engine = _make_engine(get_settings().database_url)
+    return _engine
+
+
+def get_session_local():
+    global _session_local
+    if _session_local is None:
+        _session_local = sessionmaker(
+            bind=get_engine(), autoflush=False, autocommit=False, expire_on_commit=False
+        )
+    return _session_local
+
+
+def SessionLocal() -> Session:
+    return get_session_local()()
 
 
 def get_db() -> Generator[Session, None, None]:

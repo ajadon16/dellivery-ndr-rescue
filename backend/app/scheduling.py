@@ -46,10 +46,10 @@ def validate_reattempt_date(
 
     if target_date < base:
         return False, "past_date"
-    if target_date > max_date:
-        return False, "beyond_window"
     if target_date.weekday() == 6:
         return False, "sunday_not_allowed"
+    if target_date > max_date:
+        return False, "beyond_window"
     return True, "ok"
 
 

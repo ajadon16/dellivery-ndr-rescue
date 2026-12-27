@@ -44,6 +44,56 @@ class TokenBucketRateLimiter:
             sleep_fn(min(max(wait_seconds, 0.05), 5.0))
 
 
+class RateLimiterUnavailableError(RuntimeError):
+    """Raised when distributed Redis rate limiting is required but unavailable (fail-closed)."""
+
+
+class RedisRateLimiter:
+    """
+    Distributed fixed-window rate limiter backed by Redis so multiple worker
+    processes share the <=30 RPM TMS quota per tenant/API key.
+    Fails closed (raises RateLimiterUnavailableError) when Redis is unreachable
+    or fails commands, preventing uncoordinated per-process quota overruns.
+    """
+
+    def __init__(self, redis_url: str, key_scope: str, rate_per_minute: int = 25, redis_client=None):
+        self.rate_per_minute = max(1, min(rate_per_minute, 30))
+        self.key_prefix = f"dlv:tms_rl:{hashlib.sha256(key_scope.encode('utf-8')).hexdigest()[:12]}"
+        self._redis = redis_client
+        if self._redis is None:
+            try:
+                import redis as redis_lib  # type: ignore
+
+                self._redis = redis_lib.Redis.from_url(redis_url, socket_connect_timeout=1, socket_timeout=1)
+            except Exception as exc:
+                self._redis = None
+                self._init_error = str(exc)
+        else:
+            self._init_error = ""
+
+    def acquire(self, sleep_fn=time.sleep) -> None:
+        if self._redis is None:
+            raise RateLimiterUnavailableError("Redis rate limiter is not initialized.")
+        while True:
+            minute_bucket = int(time.time() // 60)
+            redis_key = f"{self.key_prefix}:{minute_bucket}"
+            try:
+                pipe = self._redis.pipeline()
+                pipe.incr(redis_key, 1)
+                pipe.expire(redis_key, 70)
+                count, _ = pipe.execute()
+                if int(count) <= self.rate_per_minute:
+                    return
+                wait_s = max(60.0 - (time.time() % 60.0), 0.25)
+                sleep_fn(min(wait_s, 5.0))
+            except RateLimiterUnavailableError:
+                raise
+            except Exception as exc:
+                raise RateLimiterUnavailableError(
+                    f"Redis rate limiter command failed: {type(exc).__name__}"
+                ) from exc
+
+
 @dataclass
 class TMSResponse:
     ok: bool
@@ -52,14 +102,7 @@ class TMSResponse:
     attempts: int
     error_code: str | None = None
     error_message: str | None = None
-
-
-class TMSClientError(Exception):
-    def __init__(self, status_code: int, message: str, error_code: str | None = None, attempts: int = 1):
-        super().__init__(message)
-        self.status_code = status_code
-        self.error_code = error_code
-        self.attempts = attempts
+    uncertain: bool = False  # True when a mutating write may have succeeded but response was lost
 
 
 class TMSClient:
@@ -68,7 +111,8 @@ class TMSClient:
     - Bearer auth (never logged)
     - Token-bucket rate limiter (default 25 RPM, safely below 30 RPM limit)
     - Respects 429 Retry-After header
-    - Retries intermittent 5xx and transient network errors with exponential backoff + jitter
+    - Retries intermittent 5xx and transient connection errors with exponential backoff + jitter
+    - Marks mutating POST timeouts as uncertain=True so caller reconciles via GET /v1/shipments/{awb}
     - Sends Idempotency-Key on every mutating POST
     """
 
@@ -81,13 +125,18 @@ class TMSClient:
         max_retries: int = 4,
         timeout_seconds: float = 15.0,
         http_client: httpx.Client | None = None,
+        redis_url: str | None = None,
         sleep_fn=time.sleep,
     ):
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
         self.max_retries = max_retries
         self.timeout_seconds = timeout_seconds
-        self._limiter = TokenBucketRateLimiter(rate_per_minute=rate_limit_per_minute)
+        capped_rpm = max(1, min(rate_limit_per_minute, 30))
+        if redis_url:
+            self._limiter = RedisRateLimiter(redis_url=redis_url, key_scope=api_key or base_url, rate_per_minute=capped_rpm)
+        else:
+            self._limiter = TokenBucketRateLimiter(rate_per_minute=capped_rpm)
         self._sleep = sleep_fn
         self._client = http_client or httpx.Client(timeout=timeout_seconds)
         self._owns_client = http_client is None
@@ -130,12 +179,25 @@ class TMSClient:
     ) -> TMSResponse:
         url = f"{self.base_url}{path}"
         headers = self._headers(idempotency_key=idempotency_key)
+        is_mutating = method.upper() in ("POST", "PUT", "PATCH", "DELETE")
         last_error_code: str | None = None
         last_error_msg = "Unknown error"
         last_status = 0
 
         for attempt in range(1, self.max_retries + 2):
-            self._limiter.acquire(sleep_fn=self._sleep)
+            try:
+                self._limiter.acquire(sleep_fn=self._sleep)
+            except RateLimiterUnavailableError as exc:
+                logger.error("Distributed rate limiter unavailable; blocking TMS %s %s: %s", method, path, exc)
+                return TMSResponse(
+                    ok=False,
+                    status_code=0,
+                    data={},
+                    attempts=attempt - 1,
+                    error_code="RATE_LIMITER_UNAVAILABLE",
+                    error_message=str(exc),
+                    uncertain=False,
+                )
             try:
                 resp = self._client.request(
                     method,
@@ -144,22 +206,60 @@ class TMSClient:
                     json=json_body,
                     headers=headers,
                 )
-            except httpx.RequestError as exc:
+            except httpx.TimeoutException as exc:
                 last_status = 0
-                last_error_code = "NETWORK_ERROR"
+                last_error_code = "TIMEOUT_UNCERTAIN" if is_mutating else "TIMEOUT"
                 last_error_msg = type(exc).__name__
-                logger.warning("TMS %s %s network error (attempt %d/%d): %s", method, path, attempt, self.max_retries + 1, last_error_msg)
+                logger.warning(
+                    "TMS %s %s timeout (attempt %d/%d): %s",
+                    method, path, attempt, self.max_retries + 1, last_error_msg,
+                )
+                # For mutating writes, DO NOT blindly retry: server may have committed!
+                # Return uncertain=True so caller persists UNCERTAIN_WRITE and reconciles via GET.
+                if is_mutating:
+                    return TMSResponse(
+                        ok=False,
+                        status_code=0,
+                        data={},
+                        attempts=attempt,
+                        error_code=last_error_code,
+                        error_message=f"Write timed out ({last_error_msg}); outcome uncertain until reconciled.",
+                        uncertain=True,
+                    )
                 if attempt <= self.max_retries:
                     delay = min(0.5 * (2 ** (attempt - 1)) + random.uniform(0, 0.25), 8.0)
                     self._sleep(delay)
                     continue
                 return TMSResponse(
-                    ok=False,
-                    status_code=0,
-                    data={},
-                    attempts=attempt,
-                    error_code=last_error_code,
-                    error_message=last_error_msg,
+                    ok=False, status_code=0, data={}, attempts=attempt,
+                    error_code=last_error_code, error_message=last_error_msg,
+                )
+            except httpx.RequestError as exc:
+                last_status = 0
+                last_error_code = "NETWORK_ERROR"
+                last_error_msg = type(exc).__name__
+                logger.warning(
+                    "TMS %s %s network error (attempt %d/%d): %s",
+                    method, path, attempt, self.max_retries + 1, last_error_msg,
+                )
+                # If a mutating write suffers a transport break other than ConnectError, outcome may be uncertain
+                if is_mutating and not isinstance(exc, httpx.ConnectError):
+                    return TMSResponse(
+                        ok=False,
+                        status_code=0,
+                        data={},
+                        attempts=attempt,
+                        error_code="NETWORK_UNCERTAIN",
+                        error_message=f"Transport interrupted ({last_error_msg}); outcome uncertain until reconciled.",
+                        uncertain=True,
+                    )
+                if attempt <= self.max_retries:
+                    delay = min(0.5 * (2 ** (attempt - 1)) + random.uniform(0, 0.25), 8.0)
+                    self._sleep(delay)
+                    continue
+                return TMSResponse(
+                    ok=False, status_code=0, data={}, attempts=attempt,
+                    error_code=last_error_code, error_message=last_error_msg,
                 )
 
             last_status = resp.status_code
@@ -189,7 +289,6 @@ class TMSClient:
                 self._sleep(delay)
                 continue
 
-            # Non-retryable 4xx or exhausted retries
             try:
                 data = resp.json() if resp.content else {}
             except Exception:

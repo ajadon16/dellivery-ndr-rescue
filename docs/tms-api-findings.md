@@ -1,6 +1,6 @@
 # TMS Sandbox API — Live Inspection Findings
 
-**Endpoint Base URL:** `https://d2fx6o52qv8n2b.cloudfront.net/`  
+**Endpoint Base URL:** `https://d2fx6o52qv8n2b.cloudfront.net/`
 **Inspected:** 2026-12-26
 
 ## 1. Documentation Endpoint (`GET /`) — Verified

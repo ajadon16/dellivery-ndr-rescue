@@ -18,6 +18,17 @@ class CostSummary:
     cost_per_rescued_estimated_inr: float | None
     cost_per_rescued_combined_inr: float | None
     notes: str
+    ai_cost_status: str = "UNMEASURED_OR_DISABLED"
+    communication_cost_status: str = "UNMEASURED_OR_DISABLED"
+    infra_cost_status: str = "UNMEASURED_OR_DISABLED"
+
+
+def _bucket_status(actual: float, estimated: float) -> str:
+    if actual > 0:
+        return "ACTUAL"
+    if estimated > 0:
+        return "ESTIMATED"
+    return "UNMEASURED_OR_DISABLED"
 
 
 def compute_cost_summary(
@@ -61,4 +72,7 @@ def compute_cost_summary(
         cost_per_rescued_estimated_inr=cpr_est,
         cost_per_rescued_combined_inr=cpr_combined,
         notes=notes,
+        ai_cost_status=_bucket_status(actual_ai_inr, estimated_ai_inr),
+        communication_cost_status=_bucket_status(actual_comm_inr, estimated_comm_inr),
+        infra_cost_status=_bucket_status(actual_infra_inr, estimated_infra_inr),
     )

@@ -45,34 +45,41 @@ def detect_language(text: str, fallback: str | None = None) -> str:
 
 # --- Confirmation / Rejection ---
 _CONFIRM_RE = re.compile(
-    r"(?i)(?:^\s*(?:yes|yeah|yep|ok|okay|sure|confirm|confirmed|correct|right)\b|"
+    r"(?i)(?:"
+    r"^\s*(?:yes|yeah|yep|ok|okay|sure|confirm|confirmed|correct|right|haan|han|ji\s+haan)\s*[.!,।]*\s*$|"
+    r"^\s*(?:हाँ|हां|जी\s*हाँ|ठीक\s*है)\s*[.!,।]*\s*$|"
     r"\byes[, ]+correct\b|\bhaan[, ]+sahi\s+hai\b|\bsahi\s+hai\b|\btheek\s+hai\b|"
     r"हाँ[, ]*सही\s*है|सही\s*है|जी\s*हाँ|"
-    r"ஆம்[, ]*சரி|சரி\s*தான்|ஆம்)"
+    r"ஆம்[, ]*சரி|சரி\s*தான்|ஆம்"
+    r")"
 )
 _REJECT_RE = re.compile(
-    r"(?i)(?:^\s*(?:no|nope|wrong|change|cancel\s+that|not\s+correct)\b|"
-    r"\bnahi\s+galat\b|\bgalat\s+hai\b|नहीं[, ]*गलत|தவறு)"
+    r"(?i)(?:"
+    r"^\s*(?:no|nope|nahi|nahin|nai|wrong|change|cancel\s+that|not\s+correct)\s*[.!,।]*\s*$|"
+    r"^\s*(?:नहीं|नही|ना)\s*[.!,।]*\s*$|"
+    r"\bnahi[, ]+galat\b|\bgalat\s+hai\b|नहीं[, ]*गलत|தவறு"
+    r")"
 )
 
 # --- Prepaid intent ---
 _PREPAID_RE = re.compile(
     r"(?i)(?:\bupi\b|\bprepaid\b|\bonline\s+pay\b|\bpay\s+online\b|\bpayment\s+link\b|"
-    r"\bpay\s+now\b|\bonline\s+payment\b|\bgpay\b|\bphonepe\b|\bpaytm\b|"
-    r"ऑनलाइन\s*भुगतान|नकद\s*नहीं|यूपीआई|"
+    r"\bpay\s+now\b|\bonline\s+payment\b|\bgpay\b|\bphonepe\b|\bpaytm\b|\bqr(?:\s*code)?\b|\bscanner\b|"
+    r"ऑनलाइन\s*भुगतान|नकद\s*नहीं|यूपीआई|क्यूआर|"
     r"ஆன்லைனில்|பணம்\s*இல்லை)"
 )
 
 # --- RTO / Refusal intent ---
 _RTO_RE = re.compile(
-    r"(?i)(?:\bnever\s+ordered\b|\bdid\s+not\s+order\b|\bdidn't\s+order\b|\bnot\s+ordered\b|"
-    r"\bdon't\s+want\s+it\b|\bdont\s+want\s+it\b|\bcancel\s+it\b|\breturn\s+it\b|\bmark\s+rto\b|"
-    r"\border\s+hi\s+nahi\b|\bcancel\s+karo\b|\bnahi\s+chahiye\b|\bwapas\s+le\s+jao\b|"
-    r"ऑर्डर\s*नहीं\s*किया|रद्द\s*कीजिए|नहीं\s*चाहिए|वापस\s*ले\s*जाइए|"
+    r"(?i)(?:\bnever\s+(?:ordered|placed)\b|\bdid\s+not\s+(?:order|place)\b|\bdidn't\s+(?:order|place)\b|\bnot\s+ordered\b|"
+    r"\bdon't\s+want\s+it\b|\bdont\s+want\s+it\b|\bcancel\s+it\b|\bcancel\s+kar\s*do\b|\breturn\s+it\b|\bmark\s+rto\b|"
+    r"\border\s+(?:hi\s+)?nahi\s*(?:kiya|dala|mangaya|mangwaya)?\b|\bnahi\s+(?:mangaya|mangwaya)\b|"
+    r"\bcancel\s+karo\b|\bnahi\s+chahiye\b|\bwapas\s+le\s+jao\b|"
+    r"ऑर्डर\s*नहीं\s*(?:किया|डाला|मंगाया)|रद्द\s*कीजिए|नहीं\s*चाहिए|वापस\s*ले\s*जाइए|"
     r"ஆர்டர்\s*செய்யவில்லை|ரத்து\s*செய்யுங்கள்|இனி\s*வேண்டாம்|திருப்பி\s*அனுப்புங்கள்)"
 )
 
-# --- Date offset extraction ---
+# --- Date offset & weekday extraction ---
 _DAY_OFFSET_2_RE = re.compile(
     r"(?i)(?:\bday\s+after\s+tomorrow\b|\bparso\b|\bparson\b|परसों|நாளை\s*மறுநாள்)"
 )
@@ -82,7 +89,30 @@ _DAY_OFFSET_1_RE = re.compile(
 _DAY_OFFSET_0_RE = re.compile(
     r"(?i)(?:\btoday\b|\baaj\b|आज|இன்று)"
 )
+_NEXT_WEEK_RE = re.compile(
+    r"(?i)(?:\bnext\s+week\b|\bagle\s+hafte\b|अगले\s*हफ्ते|अगले\s*सप्ताह|அடுத்த\s*வாரம்)"
+)
+_DATE_NEGATION_RE = re.compile(
+    r"(?i)(?:not\s+(?:at\s+)?home|not\s+available|busy|away|out\s+of\s+(?:town|station)|travelling|traveling|"
+    r"ghar\s+pe\s+nahi|nahi\s+hoon|available\s+nahi|घर\s*पर\s*नहीं)"
+)
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+
+_WEEKDAYS = {
+    "monday": 0, "mon": 0, "somwar": 0, "सोमवार": 0, "திங்கள்": 0,
+    "tuesday": 1, "tue": 1, "tues": 1, "mangalwar": 1, "मंगलवार": 1, "செவ்வாய்": 1,
+    "wednesday": 2, "wed": 2, "budhwar": 2, "बुधवार": 2, "புதன்": 2,
+    "thursday": 3, "thu": 3, "thur": 3, "thurs": 3, "guruwar": 3, "गुरुवार": 3, "வியாழன்": 3,
+    "friday": 4, "fri": 4, "shukrawar": 4, "शुक्रवार": 4, "வெள்ளி": 4,
+    "saturday": 5, "sat": 5, "shaniwar": 5, "शनिवार": 5, "சனி": 5,
+    "sunday": 6, "sun": 6, "raviwar": 6, "रविवार": 6, "ஞாயிறு": 6,
+}
+_WEEKDAY_RE = re.compile(
+    r"(?i)(?:\b(monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|"
+    r"friday|fri|saturday|sat|sunday|sun|somwar|mangalwar|budhwar|guruwar|shukrawar|shaniwar|raviwar)\b|"
+    r"(सोमवार|मंगलवार|बुधवार|गुरुवार|शुक्रवार|शनिवार|रविवार)|"
+    r"(திங்கள்|செவ்வாய்|புதன்|வியாழன்|வெள்ளி|சனி|ஞாயிறு))"
+)
 
 # --- Slot extraction ---
 _SLOT_MORNING_RE = re.compile(r"(?i)(?:\bmorning\b|\bsubah\b|\bsavere\b|सुबह|காலை)")
@@ -98,21 +128,56 @@ _ADDRESS_TRIGGER_RE = re.compile(
 )
 
 
+def _is_negated_date_clause(text: str, start: int, end: int) -> bool:
+    """Checks the local clause around a matched date token for unavailability negation."""
+    window_start = max(0, start - 32)
+    window_end = min(len(text), end + 20)
+    clause = text[window_start:window_end]
+    # Split on comma/period so "I was not at home yesterday, come tomorrow" doesn't negate "tomorrow"
+    prefix = text[window_start:start]
+    if "," in prefix or "." in prefix or "but" in prefix.lower():
+        after_sep = re.split(r"[,.;]|\bbut\b", prefix, flags=re.IGNORECASE)[-1]
+        clause = after_sep + text[start:window_end]
+    return bool(_DATE_NEGATION_RE.search(clause))
+
+
 def extract_day_offset_or_date(text: str, ref_utc: datetime | None = None) -> tuple[date | None, int | None]:
-    iso_m = _ISO_DATE_RE.search(text or "")
+    raw = text or ""
     base = today_ist(ref_utc)
+
+    iso_m = _ISO_DATE_RE.search(raw)
     if iso_m:
         try:
             d = date.fromisoformat(iso_m.group(1))
             return d, (d - base).days
         except ValueError:
             pass
-    if _DAY_OFFSET_2_RE.search(text or ""):
-        return base + timedelta(days=2), 2
-    if _DAY_OFFSET_1_RE.search(text or ""):
-        return base + timedelta(days=1), 1
-    if _DAY_OFFSET_0_RE.search(text or ""):
-        return base, 0
+
+    if _NEXT_WEEK_RE.search(raw):
+        d = base + timedelta(days=7)
+        return d, 7
+
+    for m in _WEEKDAY_RE.finditer(raw):
+        if _is_negated_date_clause(raw, m.start(), m.end()):
+            continue
+        token = (m.group(1) or m.group(2) or m.group(3) or "").lower()
+        target_wd = _WEEKDAYS.get(token)
+        if target_wd is not None:
+            delta = (target_wd - base.weekday()) % 7
+            if delta == 0:
+                delta = 7 if "next" in raw.lower() else 0
+            return base + timedelta(days=delta), delta
+
+    for rx, offset in (
+        (_DAY_OFFSET_2_RE, 2),
+        (_DAY_OFFSET_1_RE, 1),
+        (_DAY_OFFSET_0_RE, 0),
+    ):
+        for m in rx.finditer(raw):
+            if _is_negated_date_clause(raw, m.start(), m.end()):
+                continue
+            return base + timedelta(days=offset), offset
+
     return None, None
 
 
@@ -126,10 +191,28 @@ def extract_slot(text: str) -> str | None:
     return None
 
 
+def has_ambiguous_multi_date_or_slot(text: str) -> bool:
+    """
+    Detects contradictory / alternative date+slot choices like
+    'kal subah ya parso shaam dekh lo' or 'tomorrow morning or Friday evening'
+    so the engine asks the customer to pick ONE instead of silently mixing them.
+    """
+    raw = text or ""
+    if not re.search(r"(?i)(?:\bya\b|\bor\b|\beither\b|या|அல்லது)", raw):
+        return False
+    date_hits = 0
+    for rx in (_DAY_OFFSET_2_RE, _DAY_OFFSET_1_RE, _DAY_OFFSET_0_RE, _WEEKDAY_RE):
+        if rx.search(raw):
+            date_hits += 1
+    slot_hits = sum(1 for rx in (_SLOT_MORNING_RE, _SLOT_AFTERNOON_RE, _SLOT_EVENING_RE) if rx.search(raw))
+    return date_hits >= 2 or slot_hits >= 2
+
+
 def extract_address_fields(text: str) -> dict[str, Any]:
     """
     Extracts structured line1, landmark, and pincode (including detecting invalid
-    5-digit or 7-digit pincodes so the customer is prompted to correct them).
+    5-digit or 7-digit pincodes and pincode-first addresses with or without commas,
+    without placing the pincode or landmark inside line1).
     """
     raw = (text or "").strip()
     pincode_raw = None
@@ -137,14 +220,14 @@ def extract_address_fields(text: str) -> dict[str, Any]:
     if m_pin:
         pincode_raw = m_pin.group(1)
 
-    # Extract landmark
+    # Extract landmark (English, Hinglish, Hindi, Tamil)
     landmark = None
     landmark_patterns = [
-        r"(?i)landmark\s*[:\-]?\s*([^,]+?)(?:,\s*(?:pin|pincode|पिनकोड|பின்கோடு|\d{5,7})|$)",
-        r"(?i)\bnear\s+([^,]+?)(?:,\s*(?:pin|pincode|पिनकोड|பின்கோடு|\d{5,7})|$)",
-        r"(?i),\s*([^,]+?)\s+ke\s+paas\b",
-        r",\s*([^,]+?)\s+के\s+पास",
-        r",\s*([^,]+?)\s+அருகில்",
+        r"(?i)landmark\s*[:\-]?\s*([^,]+?)(?:,|$)",
+        r"(?i)\b(?:near|opposite|opp\.?|behind)\s+([^,]+?)(?:,|\s+\d+\s+[A-Za-z]|$)",
+        r"(?i),\s*([^,]+?)\s+ke\s+(?:paas|samne|saamne|peeche)\b",
+        r",\s*([^,]+?)\s+के\s+(?:पास|सामने|पीछे)",
+        r",\s*([^,]+?)\s+(?:அருகில்|எதிரில்)",
     ]
     for pat in landmark_patterns:
         m = re.search(pat, raw)
@@ -152,33 +235,47 @@ def extract_address_fields(text: str) -> dict[str, Any]:
             landmark = m.group(1).strip(" .।,")
             break
 
-    # Extract line1 by removing leading trigger phrase and trailing landmark/pincode parts
-    line1 = raw
+    # Remove leading trigger/conversational noise phrases
+    cleaned = raw
     prefix_patterns = [
         r"(?i)^the\s+address\s+is\s+wrong\.\s*it\s+is\s+",
         r"(?i)^house\s+no\s+is\s+missing\.\s*full\s+address:\s*",
+        r"(?i)^new\s+address\s+is\s+",
         r"(?i)^address\s+galat\s+hai\.\s*",
         r"(?i)^ghar\s+ka\s+number\s+missing\s+tha\.\s*",
         r"^पता\s*गलत\s*है।\s*",
         r"^முகவரி\s*தவறு\.\s*",
     ]
     for pat in prefix_patterns:
-        line1 = re.sub(pat, "", line1)
+        cleaned = re.sub(pat, "", cleaned)
 
-    cut_patterns = [
-        r"(?i),\s*(?:near|landmark)\b.*$",
-        r"(?i),\s*[^,]+\s+ke\s+paas\b.*$",
-        r",\s*[^,]+\s+के\s+पास.*$",
-        r",\s*[^,]+\s+அருகில்.*$",
-        r"(?i),\s*(?:pin|pincode|पिनकोड|பின்கோடு)\b.*$",
-    ]
-    for pat in cut_patterns:
-        line1 = re.sub(pat, "", line1)
+    # Split into comma-separated segments and filter out pure pincode / landmark / meta segments
+    parts = [p.strip(" .।,") for p in cleaned.split(",")]
+    addr_parts: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if re.fullmatch(r"(?i)(?:pin|pincode|पिनकोड|பின்கோடு)?\s*[:\-]?\s*\d{5,7}", part):
+            continue
+        if re.search(r"(?i)^only\s+(?:pin|pincode)\b", part) or re.search(r"(?i)^rest\s+is\s+same$", part):
+            continue
+        # Remove inline "near/opposite/behind <landmark>" prefix if no comma separated it from house number
+        part_clean = part
+        if landmark and re.search(r"(?i)\b(?:near|opposite|opp\.?|behind)\s+", part_clean):
+            lm_escaped = re.escape(landmark)
+            part_clean = re.sub(rf"(?i)\b(?:near|opposite|opp\.?|behind)\s+{lm_escaped}\s*", "", part_clean).strip(" .।,")
+            if not part_clean:
+                continue
+        if re.search(r"(?i)(?:^\s*landmark\b|\bke\s+(?:paas|samne|saamne|peeche)\b|के\s+(?:पास|सामने|पीछे)|அருகில்|எதிரில்)", part_clean):
+            continue
+        part_no_pin = re.sub(r"(?i)\s*(?:pin|pincode|पिनकोड|பின்கோடு)?\s*[:\-]?\s*\b\d{5,7}\b\s*", " ", part_clean).strip(" .।,")
+        if part_no_pin:
+            addr_parts.append(part_no_pin)
 
-    line1 = line1.strip(" .।,")
+    line1 = ", ".join(addr_parts).strip(" .।,") if addr_parts else None
 
     return {
-        "line1": line1 if line1 else None,
+        "line1": line1,
         "landmark": landmark,
         "pincode": pincode_raw,
         "pincode_valid_format": bool(pincode_raw and len(pincode_raw) == 6 and pincode_raw.isdigit()),
@@ -602,7 +699,27 @@ def process_customer_turn(
             )
         )
 
-    # 11. Re-attempt scheduling workflow (strict Sunday & IST window check)
+    # 11. Re-attempt scheduling workflow (strict Sunday, ambiguity & IST window check)
+    if has_ambiguous_multi_date_or_slot(customer_text):
+        opts = format_date_options(ctx.ref_utc, lang)
+        replies = {
+            "en": f"You mentioned multiple options. Please pick ONE preferred date and slot (morning/afternoon/evening). {opts}",
+            "hinglish": f"Aapne ek se zyada options bataye hain. Please koi EK date aur slot (subah/dopahar/shaam) chunein. {opts}",
+            "hi": f"आपने एक से अधिक विकल्प बताए हैं। कृपया कोई एक तारीख और समय (सुबह/दोपहर/शाम) चुनें। {opts}",
+            "ta": f"நீங்கள் பல விருப்பங்களைக் குறிப்பிட்டுள்ளீர்கள். ஒரு தேதி மற்றும் நேரத்தை (காலை/மதியம்/மாலை) தேர்ந்தெடுக்கவும். {opts}",
+        }
+        return _apply_outbound_safety(
+            EngineDecision(
+                reply_text=replies.get(lang, replies["en"]),
+                new_state="AWAITING_DETAILS",
+                language=lang,
+                intent="reattempt_clarify_ambiguous",
+                pending_action="reattempt",
+                pending_payload={},
+                guardrail_flags=["ambiguous_multi_option"],
+            )
+        )
+
     target_date, day_offset = extract_day_offset_or_date(customer_text, ref_utc=ctx.ref_utc)
     slot = extract_slot(customer_text)
     if target_date is not None or slot is not None:

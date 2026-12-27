@@ -1,8 +1,8 @@
 # Dellivery NDR Rescue — Discovery Note
 
-**Prepared for:** Ritu Malhotra (Head of Last-Mile Operations), Karan (TMS Engineering), Fatima (NDR Desk Lead)  
-**Pilot Pack Inspected:** `1797841775583-dellivery_pack_v1.1.zip` (2,000 NDR events, 300 gold conversations, brief, kick-off transcript)  
-**TMS Sandbox Docs:** `https://d2fx6o52qv8n2b.cloudfront.net/`  
+**Prepared for:** Ritu Malhotra (Head of Last-Mile Operations), Karan (TMS Engineering), Fatima (NDR Desk Lead)
+**Pilot Pack Inspected:** `1797841775583-dellivery_pack_v1.1.zip` (2,000 NDR events, 300 gold conversations, brief, kick-off transcript)
+**TMS Sandbox Docs:** `https://d2fx6o52qv8n2b.cloudfront.net/`
 **Full Technical Findings:** [technical-discovery.md](technical-discovery.md)
 
 ---
@@ -19,6 +19,9 @@
   - Reduce median time to resolve to **<2 hours**.
   - Reach every NDR customer within **30 minutes** on chat in their language.
   - Keep AI/messaging cost per rescued shipment at **≤ INR 10** (finance threshold from kick-off).
+- **Scope & Non-Scope:**
+  - *In scope:* Automated NDR ingestion (webhook + polling), multilingual chat recovery (`en`, `hi`, `hinglish`, `ta`), deterministic scheduling/pincode/guardrail enforcement, idempotent TMS write-back with uncertain-write reconciliation, ops console with human takeover, 300-conversation evaluation, and optional Twilio voice fallback.
+  - *Non-scope:* Production WhatsApp Business API provisioning (replaced locally by the Chat Simulator), payment gateway checkout UI (prepaid link generation is delegated to TMS), and live carrier dispatch tracking after TMS re-attempt confirmation.
 
 ---
 

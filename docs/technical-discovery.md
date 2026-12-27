@@ -1,8 +1,8 @@
 # Dellivery NDR Rescue — Technical Discovery Report
 
-**Repository:** `https://github.com/ajadon16/dellivery-ndr-rescue`  
-**Inspected Archive:** `1797841775583-dellivery_pack_v1.1.zip` (all 5 files, all 2,000 NDR records, all 300 sample conversations)  
-**TMS Sandbox Docs:** `https://d2fx6o52qv8n2b.cloudfront.net/`  
+**Repository:** `https://github.com/ajadon16/dellivery-ndr-rescue`
+**Inspected Archive:** `1797841775583-dellivery_pack_v1.1.zip` (all 5 files, all 2,000 NDR records, all 300 sample conversations)
+**TMS Sandbox Docs:** `https://d2fx6o52qv8n2b.cloudfront.net/`
 **Formal 2-Page Note:** [discovery.md](discovery.md)
 
 > **Verification Legend:** Every fact in Sections 1–5 is tagged **[Verified]** (directly observed in supplied files or fetched TMS docs), **[Assumed]** (reasonable engineering assumption to confirm before/during build), or **[Unverified]** (not observable without provisioning credentials or calling live endpoints).
