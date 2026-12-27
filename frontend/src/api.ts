@@ -116,4 +116,7 @@ export const api = {
   latestEval: () => request<EvalRunData | null>('/api/eval/latest'),
   runEval: () => request<EvalRunData>('/api/eval/run', { method: 'POST' }),
   triggerPoll: () => request('/api/tms/poll', { method: 'POST' }),
+  demoOverview: () => request<OverviewData>('/api/demo/overview'),
+  demoListCases: () => request<NDRCaseListItem[]>('/api/demo/cases'),
+  demoGetCase: (awb: string) => request<NDRCaseDetail>(`/api/demo/cases/${encodeURIComponent(awb)}`),
 };

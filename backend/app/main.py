@@ -102,9 +102,11 @@ app.add_middleware(
 
 
 from app.routes_closure import router as closure_router
+from app.routes_demo import router as demo_router
 from app.routes_eval_api import router as eval_api_router
 
 app.include_router(closure_router)
+app.include_router(demo_router)
 app.include_router(eval_api_router)
 
 @app.get("/health")

@@ -436,12 +436,15 @@ The worker waits for PostgreSQL, Redis and backend health checks before starting
 | Service | Local URL |
 |---|---|
 | Operations Console | http://localhost:3000 |
+| Public Read-Only Demo (No API Key) | http://localhost:3000/?demo=1 |
 | Backend API | http://localhost:8001 |
 | Swagger Documentation | http://localhost:8001/docs |
 | Health Check | http://localhost:8001/health |
 | Readiness Check | http://localhost:8001/ready |
 
 Health and readiness endpoints are also proxied through the frontend.
+
+> **Public Demo Mode & Limitations:** `http://localhost:3000/?demo=1` (or clicking **Public Demo** in the top bar) loads sanitized synthetic sample data from `/api/demo/overview`, `/api/demo/cases`, and `/api/demo/cases/{awb}` without requiring an API key. All mutation controls (Take Over, Release, Send, Poll, Retry, Simulator replies, Brand edits, Eval run) are disabled in Public Demo mode. To access live authenticated operations when `AUTH_ENABLED=true`, click **API Key** in the top bar and enter a valid `OPS_API_KEY` or `ADMIN_API_KEY`.
 
 ### 5. Run Tests
 

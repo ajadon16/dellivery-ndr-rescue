@@ -98,6 +98,13 @@ export function App() {
 
   const [apiKeyInput, setApiKeyInput] = useState(() => getStoredApiKey());
   const [showKeyBox, setShowKeyBox] = useState(false);
+  const [demoMode, setDemoMode] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('demo') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   const [stateFilter, setStateFilter] = useState('');
   const [reasonFilter, setReasonFilter] = useState('');
@@ -124,6 +131,17 @@ export function App() {
     setLoading(true);
     try {
       setError('');
+      if (demoMode) {
+        const [ov, list] = await Promise.all([api.demoOverview(), api.demoListCases()]);
+        setOverview(ov);
+        setCases(list);
+        const awbToLoad = selectedAwb || list[0]?.awb || '';
+        if (awbToLoad) {
+          setSelectedAwb(awbToLoad);
+          setDetail(await api.demoGetCase(awbToLoad));
+        }
+        return;
+      }
       const [ov, cs, list] = await Promise.all([
         api.overview(),
         api.costs(),
@@ -154,11 +172,16 @@ export function App() {
         setAuditLogs(await api.listAudit());
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to reach backend API');
+      const msg = e instanceof Error ? e.message : 'Failed to reach backend API';
+      if (!demoMode && (msg.includes('401') || msg.includes('403') || msg.includes('Authentication required'))) {
+        setDemoMode(true);
+        return;
+      }
+      setError(msg);
     } finally {
       setLoading(false);
     }
-  }, [stateFilter, reasonFilter, outcomeFilter, searchQuery, selectedAwb, tab, opStatusFilter]);
+  }, [demoMode, stateFilter, reasonFilter, outcomeFilter, searchQuery, selectedAwb, tab, opStatusFilter]);
 
   useEffect(() => {
     void refresh();
@@ -173,7 +196,7 @@ export function App() {
   const selectCase = async (awb: string) => {
     setSelectedAwb(awb);
     try {
-      const d = await api.getCase(awb);
+      const d = demoMode ? await api.demoGetCase(awb) : await api.getCase(awb);
       setDetail(d);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -308,12 +331,24 @@ export function App() {
             <p className="topbar-sub">{TAB_TITLES[tab].subtitle}</p>
           </div>
           <div className="topbar-actions">
+            {demoMode && <span className="badge warn">PUBLIC READ-ONLY DEMO</span>}
             <span className={`badge ${overview?.tms_configured ? 'ok' : 'warn'}`}>
               TMS: {overview?.tms_configured ? 'Connected' : 'Unavailable (Safe Queue)'}
             </span>
             <span className="badge ok">
               Engine: {overview?.llm_configured ? 'Deterministic + LLM' : 'Deterministic (No Key Needed)'}
             </span>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                setDemoMode((v) => !v);
+                setSelectedAwb('');
+                setDetail(null);
+              }}
+            >
+              {demoMode ? 'Authenticated Ops' : 'Public Demo'}
+            </button>
             <button type="button" className="secondary" onClick={() => setShowKeyBox((v) => !v)}>
               API Key
             </button>
@@ -360,6 +395,11 @@ export function App() {
             </div>
           )}
 
+          {demoMode && (
+            <div className="banner info">
+              <strong>Public Read-Only Demo Mode:</strong> Displaying sanitized synthetic sample data. No live customer PII, API keys, or TMS mutations are permitted.
+            </div>
+          )}
           {error && <div className="banner error">{error}</div>}
           {notice && <div className="banner info">{notice}</div>}
 
@@ -428,13 +468,13 @@ export function App() {
                   <strong>{overview.reminder_policy.escalate_after_minutes} min</strong>.
                 </p>
                 <div className="controls">
-                  <button type="button" onClick={() => void handleCreateSim()}>
+                  <button type="button" disabled={demoMode} onClick={() => void handleCreateSim()}>
                     + Create Local Demo Case
                   </button>
                   <button
                     type="button"
                     className="secondary"
-                    disabled={!overview.tms_configured}
+                    disabled={demoMode || !overview.tms_configured}
                     onClick={() =>
                       void api
                         .triggerPoll()
@@ -633,16 +673,17 @@ export function App() {
                         <div className="controls">
                           <input
                             style={{ flex: 1 }}
-                            placeholder="Type as customer (e.g. 'kal shaam ko bhej do', 'send QR code', 'STOP')"
+                            placeholder={demoMode ? 'Read-only demo mode (mutations disabled)' : "Type as customer (e.g. 'kal shaam ko bhej do', 'send QR code', 'STOP')"}
                             value={simReply}
+                            disabled={demoMode}
                             onChange={(e) => setSimReply(e.target.value)}
-                            onKeyDown={(e) => e.key === 'Enter' && void handleSimReply()}
+                            onKeyDown={(e) => e.key === 'Enter' && !demoMode && void handleSimReply()}
                           />
-                          <button type="button" onClick={() => void handleSimReply()}>
+                          <button type="button" disabled={demoMode} onClick={() => void handleSimReply()}>
                             Send as Customer
                           </button>
                         </div>
-                      ) : (
+                      ) : !demoMode ? (
                         <div className="controls">
                           <input
                             value={agentName}
@@ -704,6 +745,10 @@ export function App() {
                           >
                             Send
                           </button>
+                        </div>
+                      ) : (
+                        <div className="banner info" style={{ margin: 0 }}>
+                          Read-only demo: Human takeover and outbound messaging are disabled.
                         </div>
                       )}
 
